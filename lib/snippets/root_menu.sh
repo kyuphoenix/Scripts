@@ -38,6 +38,14 @@ while true; do
                 printf "  ● Nginx 伪装网站   : ${C_RED}🔴 未运行${C_RESET}\n"
             fi
         fi
+
+        if [ "$ACTIVE_PROTO" = "Cloudflare Tunnel (VLESS+WS)" ] || [ "$CF_INSTALLED" -eq 1 ]; then
+            if [ "$CF_RUNNING" -eq 1 ]; then
+                printf "  ● cloudflared 隧道 : ${C_GREEN}🟢 运行中${C_RESET} ${C_GRAY}(PID: %s, 模式: %s, 保活: %s)${C_RESET}\n" "${CF_PID:-未知}" "${CF_TUNNEL_MODE:-未知}" "$( [ "$CF_WATCHDOG_CRON" -eq 1 ] && echo "已启用" || echo "未启用" )"
+            else
+                printf "  ● cloudflared 隧道 : ${C_RED}🔴 已停止${C_RESET} ${C_GRAY}(模式: %s)${C_RESET}\n" "${CF_TUNNEL_MODE:-未知}"
+            fi
+        fi
         printf "${C_GRAY}──────────────────────────────────────────────────────────${C_RESET}\n"
         printf "  ${C_GREEN}✔ 检测到当前系统已成功部署代理节点服务！${C_RESET}\n\n"
     else

@@ -227,6 +227,40 @@ cat << EOF > "$CONF_DIR/config.json"
 }
 EOF
 
+elif [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+cat << EOF > "$CONF_DIR/config.json"
+{
+  "log": {
+    "disabled": false,
+    "level": "info",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-ws-in",
+      "listen": "127.0.0.1",
+      "listen_port": ${PORT},
+      "users": [
+        {
+          "uuid": "${USER_UUID}"
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": "${WS_PATH}"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+
 else
 cat << EOF > "$CONF_DIR/config.json"
 {
@@ -341,6 +375,157 @@ if [ "$STATUS_OK" -ne 1 ]; then
     exit 1
 fi
 
+# ---------- 6.5. Cloudflare Tunnel (cloudflared) 部署与保活 ----------
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    ui_info "正在部署 Cloudflare Tunnel (cloudflared)..."
+
+    case "$ARCH" in
+        x86_64|amd64)  CF_ARCH="amd64" ;;
+        aarch64|arm64) CF_ARCH="arm64" ;;
+        armv7l|armhf)  CF_ARCH="arm" ;;
+        *) ui_error "不支持的 cloudflared CPU 架构: $ARCH"; exit 1 ;;
+    esac
+
+    CF_BIN="$INSTALL_DIR/cloudflared"
+    CF_DL_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
+
+    ui_info "正在拉取 cloudflared 最新版本 (${CF_ARCH})..."
+    if ! curl -fSL --connect-timeout 15 --max-time 180 "$CF_DL_URL" -o "$CF_BIN"; then
+        ui_warn "curl 下载 cloudflared 失败，尝试使用 wget 重试..."
+        if ! command -v wget >/dev/null 2>&1; then
+            if command -v apk >/dev/null 2>&1; then
+                apk add --no-cache wget || true
+            elif command -v apt-get >/dev/null 2>&1; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -y && apt-get install -y --no-install-recommends wget || true
+            fi
+        fi
+        if ! wget -T 15 -t 3 -O "$CF_BIN" "$CF_DL_URL"; then
+            ui_error "cloudflared 下载失败，请检查服务器网络！"
+            exit 1
+        fi
+    fi
+    chmod +x "$CF_BIN"
+    CF_VER=$("$CF_BIN" --version 2>/dev/null | head -n 1 || echo "unknown")
+    ui_success "cloudflared 安装就绪: ${CF_VER}"
+
+    # 停止旧的 cloudflared 服务与进程
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop cloudflared 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service cloudflared stop 2>/dev/null || true
+    fi
+    pkill -9 cloudflared 2>/dev/null || true
+    rm -f /var/log/cloudflared.log
+
+    # 生成启动参数
+    if [ "$CF_TUNNEL_MODE" = "named" ]; then
+        CF_ARGS="tunnel --no-autoupdate --logfile /var/log/cloudflared.log run --token ${CF_TUNNEL_TOKEN}"
+    else
+        CF_ARGS="tunnel --no-autoupdate --logfile /var/log/cloudflared.log --url http://127.0.0.1:${PORT}"
+    fi
+
+    # 持久化隧道配置
+    cat << CF_ENV_EOF > "$CONF_DIR/cf_tunnel.env"
+CF_TUNNEL_MODE="${CF_TUNNEL_MODE}"
+CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN}"
+CF_TUNNEL_DOMAIN="${USER_DOMAIN}"
+CF_TUNNEL_PORT="${PORT}"
+CF_WS_PATH="${WS_PATH}"
+CF_ENV_EOF
+    chmod 600 "$CONF_DIR/cf_tunnel.env"
+
+    # 注册并启动 cloudflared 服务
+    if [ "$OS_TYPE" = "alpine" ]; then
+        cat << CF_SVC_EOF > /etc/init.d/cloudflared
+#!/sbin/openrc-run
+
+name="cloudflared"
+description="Cloudflare Tunnel Service"
+command="${CF_BIN}"
+command_args="${CF_ARGS}"
+command_background="true"
+pidfile="/run/\${RC_SVCNAME}.pid"
+output_log="/var/log/cloudflared.log"
+error_log="/var/log/cloudflared.log"
+
+depend() {
+    need net
+    after sing-box
+}
+CF_SVC_EOF
+        chmod +x /etc/init.d/cloudflared
+        rc-update add cloudflared default 2>/dev/null || true
+        rc-service cloudflared restart 2>/dev/null || rc-service cloudflared start 2>/dev/null || true
+    else
+        cat << CF_SVC_EOF > /etc/systemd/system/cloudflared.service
+[Unit]
+Description=Cloudflare Tunnel service
+After=network.target sing-box.service
+
+[Service]
+Type=simple
+ExecStart=${CF_BIN} ${CF_ARGS}
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+CF_SVC_EOF
+        systemctl daemon-reload
+        systemctl enable cloudflared 2>/dev/null || true
+        systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
+    fi
+    ui_success "cloudflared 服务已注册并启动"
+
+    # 临时隧道解析自动分配的 trycloudflare.com 域名
+    if [ "$CF_TUNNEL_MODE" = "quick" ]; then
+        ui_info "正在等待 cloudflared 获取临时隧道域名 (最多 15 秒)..."
+        TRY_DOMAIN=""
+        i=0
+        while [ "$i" -lt 15 ]; do
+            sleep 1
+            i=$((i + 1))
+            if [ -f /var/log/cloudflared.log ]; then
+                TRY_DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /var/log/cloudflared.log 2>/dev/null | head -n 1 | sed 's|https://||' || true)
+                if [ -n "$TRY_DOMAIN" ]; then
+                    break
+                fi
+            fi
+        done
+
+        if [ -n "$TRY_DOMAIN" ]; then
+            USER_DOMAIN="$TRY_DOMAIN"
+            sed -i "s|^CF_TUNNEL_DOMAIN=.*|CF_TUNNEL_DOMAIN=\"${USER_DOMAIN}\"|" "$CONF_DIR/cf_tunnel.env" 2>/dev/null || true
+            ui_success "成功获取临时隧道域名: ${USER_DOMAIN}"
+        else
+            USER_DOMAIN="获取中(请稍后在管理面板查看日志)"
+            ui_warn "暂未从日志中解析到 trycloudflare.com 域名，请稍后查看 /var/log/cloudflared.log"
+        fi
+    fi
+
+    # 创建保活巡检脚本并添加 crontab 定时任务
+    cat << 'WD_EOF' > /etc/sing-box/cf_watchdog.sh
+#!/bin/sh
+if ! pgrep -x cloudflared >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [watchdog] cloudflared 未运行，正在尝试自动拉起..." >> /var/log/cf_watchdog.log
+    if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then
+        systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/cloudflared ]; then
+        rc-service cloudflared restart 2>/dev/null || rc-service cloudflared start 2>/dev/null || true
+    fi
+fi
+WD_EOF
+    chmod +x /etc/sing-box/cf_watchdog.sh
+
+    if command -v crontab >/dev/null 2>&1; then
+        (crontab -l 2>/dev/null | grep -v "cf_watchdog.sh" || true; echo "* * * * * /etc/sing-box/cf_watchdog.sh >/dev/null 2>&1") | crontab - 2>/dev/null || true
+        ui_success "已添加 cloudflared 每分钟自动保活巡检任务 (crontab)"
+    else
+        ui_warn "未检测到 crontab 命令，跳过保活定时任务注册"
+    fi
+fi
+
 ui_info "正在查询公网 IP 地址..."
 SERVER_IP=$(curl -s4m 5 https://api.ipify.org || curl -s4m 5 https://ifconfig.me || echo "你的公网IP")
 
@@ -353,12 +538,25 @@ printf "${C_RESET}"
 printf "  ${C_BOLD}节点协议          :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${PROTO_TITLE}"
 printf "  ${C_BOLD}服务器地址 (域名) :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${USER_DOMAIN}"
 printf "  ${C_BOLD}服务器真实 IP     :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${SERVER_IP}"
-printf "  ${C_BOLD}连接端口          :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${PORT}"
-if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    printf "  ${C_BOLD}客户端连接端口    :${C_RESET} ${C_CYAN}443 (TLS)${C_RESET}\n"
+    printf "  ${C_BOLD}本地随机监听端口  :${C_RESET} ${C_CYAN}127.0.0.1:%s${C_RESET}\n" "${PORT}"
+    printf "  ${C_BOLD}WS 传输路径       :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${WS_PATH}"
     printf "  ${C_BOLD}用户 UUID         :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${USER_UUID}"
-fi
-if [ "$PROTO_NAME" != "vless_reality" ]; then
-    printf "  ${C_BOLD}认证密码          :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${PASSWORD}"
+    if [ "$CF_TUNNEL_MODE" = "named" ]; then
+        printf "  ${C_BOLD}隧道模式          :${C_RESET} ${C_GREEN}固定隧道 (Named Tunnel)${C_RESET}\n"
+    else
+        printf "  ${C_BOLD}隧道模式          :${C_RESET} ${C_GREEN}临时隧道 (Quick Tunnel)${C_RESET}\n"
+    fi
+    printf "  ${C_BOLD}保活定时任务      :${C_RESET} ${C_GRAY}crontab 每分钟巡检 (/etc/sing-box/cf_watchdog.sh)${C_RESET}\n"
+else
+    printf "  ${C_BOLD}连接端口          :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${PORT}"
+    if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+        printf "  ${C_BOLD}用户 UUID         :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${USER_UUID}"
+    fi
+    if [ "$PROTO_NAME" != "vless_reality" ]; then
+        printf "  ${C_BOLD}认证密码          :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${PASSWORD}"
+    fi
 fi
 printf "  ${C_BOLD}SNI 伪装域名      :${C_RESET} ${C_CYAN}%s${C_RESET}\n" "${USER_DOMAIN}"
 if [ "$PROTO_NAME" = "vless_reality" ]; then
@@ -416,6 +614,57 @@ cat << MIHOMO_EOF
     public-key: ${REALITY_PUBKEY}
     short-id: ${REALITY_SHORT_ID}
   client-fingerprint: chrome
+MIHOMO_EOF
+
+elif [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    ENC_WS_PATH=$(printf '%s' "$WS_PATH" | sed 's|/|%2F|g')
+    VLESS_WS_LINK="vless://${USER_UUID}@${USER_DOMAIN}:443?encryption=none&security=tls&sni=${USER_DOMAIN}&type=ws&host=${USER_DOMAIN}&path=${ENC_WS_PATH}#CF-Tunnel-VLESS-WS"
+    if [ "$CF_TUNNEL_MODE" = "named" ]; then
+        printf "${C_YELLOW}${C_BOLD}⚠️  固定隧道重要提示：${C_RESET}\n"
+        printf "  请前往 Cloudflare Zero Trust 控制台 -> Networks -> Tunnels -> 对应隧道 -> Public Hostname\n"
+        printf "  添加路由规则：域名 ${C_CYAN}%s${C_RESET} -> Service: ${C_CYAN}http://127.0.0.1:%s${C_RESET}\n" "${USER_DOMAIN}" "${PORT}"
+        printf "${C_CYAN}----------------------------------------------------------${C_RESET}\n"
+    fi
+    printf "${C_BOLD}🔗 Cloudflare Tunnel (VLESS+WS) 通用导入链接:${C_RESET}\n\n"
+    printf "${C_GREEN}%s${C_RESET}\n\n" "${VLESS_WS_LINK}"
+    printf "${C_CYAN}----------------------------------------------------------${C_RESET}\n"
+    printf "${C_BOLD}📋 sing-box 客户端 Outbound 配置片段:${C_RESET}\n"
+cat << CLIENT_EOF
+{
+  "type": "vless",
+  "tag": "cf-tunnel-ws-out",
+  "server": "${USER_DOMAIN}",
+  "server_port": 443,
+  "uuid": "${USER_UUID}",
+  "tls": {
+    "enabled": true,
+    "server_name": "${USER_DOMAIN}"
+  },
+  "transport": {
+    "type": "ws",
+    "path": "${WS_PATH}",
+    "headers": {
+      "Host": "${USER_DOMAIN}"
+    }
+  }
+}
+CLIENT_EOF
+    printf "${C_CYAN}----------------------------------------------------------${C_RESET}\n"
+    printf "${C_BOLD}📋 Mihomo (Clash Meta) 客户端 Proxy 配置片段:${C_RESET}\n"
+cat << MIHOMO_EOF
+- name: "CF-Tunnel-VLESS-WS"
+  type: vless
+  server: ${USER_DOMAIN}
+  port: 443
+  uuid: ${USER_UUID}
+  network: ws
+  tls: true
+  udp: true
+  servername: ${USER_DOMAIN}
+  ws-opts:
+    path: ${WS_PATH}
+    headers:
+      Host: ${USER_DOMAIN}
 MIHOMO_EOF
 
 elif [ "$PROTO_NAME" = "anytls" ]; then
@@ -524,7 +773,12 @@ printf "管理服务命令: ${C_YELLOW}%s${C_RESET}\n" "${SVC_MGR_CMD}"
 if [ "$PROTO_NAME" = "vless_reality" ]; then
     printf "Nginx 服务:   ${C_YELLOW}systemctl/rc-service nginx {start|stop|restart|status}${C_RESET}\n"
 fi
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    printf "隧道服务管理: ${C_YELLOW}systemctl/rc-service cloudflared {start|stop|restart|status}${C_RESET}\n"
+    printf "隧道日志文件: ${C_YELLOW}/var/log/cloudflared.log${C_RESET}\n"
+fi
 if [ "$PROTO_NAME" = "tuic" ]; then
     printf "日志文件路径: ${C_YELLOW}%s${C_RESET}\n" "${LOG_PATH}"
 fi
 printf "${C_CYAN}==========================================================${C_RESET}\n"
+post_install_prompt

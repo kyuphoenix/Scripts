@@ -12,10 +12,15 @@ printf "  ${C_CYAN}1)${C_RESET} Hysteria 2         ${C_GRAY}(推荐，超高速 
 printf "  ${C_CYAN}2)${C_RESET} TUIC v5            ${C_GRAY}(基于 QUIC 协议的高性能代理)${C_RESET}\n"
 printf "  ${C_CYAN}3)${C_RESET} AnyTLS             ${C_GRAY}(抗 TLS-in-TLS 审查的高性能 TCP 代理)${C_RESET}\n"
 printf "  ${C_CYAN}4)${C_RESET} VLESS Reality      ${C_GRAY}(偷自己证书 + Nginx 静态网页回落伪装)${C_RESET}\n"
-printf "  ${C_CYAN}5)${C_RESET} 完全卸载与清除环境 ${C_GRAY}(停止并删除服务、配置、证书、卸载Nginx)${C_RESET}\n"
+printf "  ${C_CYAN}5)${C_RESET} Cloudflare Tunnel  ${C_GRAY}(VLESS+WS 临时/固定隧道，免域名证书)${C_RESET}\n"
+printf "  ${C_CYAN}6)${C_RESET} 完全卸载与清除环境 ${C_GRAY}(停止并删除服务、配置、证书、卸载Nginx)${C_RESET}\n"
 printf "  ${C_CYAN}0)${C_RESET} ⬅️  返回主菜单     ${C_GRAY}(返回最初的主引导面板)${C_RESET}\n"
+SKIP_ACME=0
+CF_TUNNEL_MODE=""
+CF_TUNNEL_TOKEN=""
+WS_PATH=""
 while true; do
-    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-5] ${C_GRAY}[默认: 1]${C_RESET}: "
+    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-6] ${C_GRAY}[默认: 1]${C_RESET}: "
     ui_read PROTO_CHOICE
     PROTO_CHOICE=$(echo "$PROTO_CHOICE" | tr -d '[:space:]')
     PROTO_CHOICE="${PROTO_CHOICE:-1}"
@@ -36,6 +41,41 @@ while true; do
         PROTO_TITLE="VLESS + Reality"
         break
     elif [ "$PROTO_CHOICE" = "5" ]; then
+        printf "\n ${C_BOLD}请选择 Cloudflare Tunnel 代理协议：${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} VLESS + WS         ${C_GRAY}(基于 WebSocket 穿透，免公网端口与证书)${C_RESET}\n"
+        while true; do
+            printf " ${C_CYAN}?${C_RESET} 请输入选项 [1] ${C_GRAY}[默认: 1]${C_RESET}: "
+            ui_read CF_PROTO_CHOICE
+            CF_PROTO_CHOICE=$(echo "$CF_PROTO_CHOICE" | tr -d '[:space:]')
+            CF_PROTO_CHOICE="${CF_PROTO_CHOICE:-1}"
+            if [ "$CF_PROTO_CHOICE" = "1" ]; then
+                PROTO_NAME="cf_tunnel_vless_ws"
+                PROTO_TITLE="Cloudflare Tunnel (VLESS+WS)"
+                SKIP_ACME=1
+                break
+            fi
+            ui_warn "选项无效，请输入 1！"
+        done
+
+        printf "\n ${C_BOLD}请选择 Cloudflare Tunnel 隧道模式：${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 临时隧道 (Quick Tunnel)  ${C_GRAY}(免域名免Token，自动获取 trycloudflare 临时域名)${C_RESET}\n"
+        printf "  ${C_CYAN}2)${C_RESET} 固定隧道 (Named Tunnel)  ${C_GRAY}(使用自有域名 + Cloudflare 启动 Token)${C_RESET}\n"
+        while true; do
+            printf " ${C_CYAN}?${C_RESET} 请输入选项 [1-2] ${C_GRAY}[默认: 1]${C_RESET}: "
+            ui_read CF_MODE_CHOICE
+            CF_MODE_CHOICE=$(echo "$CF_MODE_CHOICE" | tr -d '[:space:]')
+            CF_MODE_CHOICE="${CF_MODE_CHOICE:-1}"
+            if [ "$CF_MODE_CHOICE" = "1" ]; then
+                CF_TUNNEL_MODE="quick"
+                break
+            elif [ "$CF_MODE_CHOICE" = "2" ]; then
+                CF_TUNNEL_MODE="named"
+                break
+            fi
+            ui_warn "选项无效，请输入 1 或 2！"
+        done
+        break
+    elif [ "$PROTO_CHOICE" = "6" ]; then
         do_uninstall
         if [ -n "$SERVER_URL" ]; then
             printf "\n${C_CYAN}?${C_RESET} 按回车键返回主菜单，或输入 q 退出 [默认: 回车]: "
@@ -62,13 +102,39 @@ while true; do
         fi
         exit 0
     fi
-    ui_warn "选项无效，请输入 0-5！"
+    ui_warn "选项无效，请输入 0-6！"
 done
 
 # 2. 域名输入与已有证书复用判断
 SKIP_CF_INPUT=0
 USER_DOMAIN=""
-if [ "$HAS_VALID_CERT" -eq 1 ] && [ -n "$EXIST_DOMAIN" ]; then
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    SKIP_CF_INPUT=1
+    SKIP_ACME=1
+    if [ "$CF_TUNNEL_MODE" = "named" ]; then
+        while true; do
+            printf "\n ${C_CYAN}?${C_RESET} 请输入你在 Cloudflare 隧道中绑定的域名 ${C_GRAY}(例如: tunnel.example.com)${C_RESET}: "
+            ui_read USER_DOMAIN
+            USER_DOMAIN=$(echo "$USER_DOMAIN" | tr -d '[:space:]')
+            if [ -n "$USER_DOMAIN" ]; then
+                break
+            fi
+            ui_warn "域名不能为空，请重新输入！"
+        done
+        while true; do
+            printf " ${C_CYAN}?${C_RESET} 请输入 cloudflared 启动 Token ${C_GRAY}(Cloudflare Zero Trust 控制台获取)${C_RESET}: "
+            ui_read CF_TUNNEL_TOKEN
+            CF_TUNNEL_TOKEN=$(echo "$CF_TUNNEL_TOKEN" | tr -d '[:space:]')
+            if [ -n "$CF_TUNNEL_TOKEN" ]; then
+                break
+            fi
+            ui_warn "启动 Token 不能为空，请重新输入！"
+        done
+    else
+        USER_DOMAIN="trycloudflare (启动后自动获取)"
+        ui_success "已选定临时隧道模式，将自动跳过域名与证书配置！"
+    fi
+elif [ "$HAS_VALID_CERT" -eq 1 ] && [ -n "$EXIST_DOMAIN" ]; then
     ui_success "检测到系统已存在有效域名证书: ${EXIST_DOMAIN} (有效期正常)"
     printf " ${C_CYAN}?${C_RESET} 是否直接复用该域名与证书？[Y/n] ${C_GRAY}[默认: Y]${C_RESET}: "
     ui_read REUSE_CERT
@@ -172,36 +238,48 @@ if [ "$SKIP_CF_INPUT" -ne 1 ]; then
     fi
 fi
 
-# 4. 端口输入与校验 (优先使用已有端口，Reality/AnyTLS 默认 443，其余默认 20000)
-if [ "$PROTO_NAME" = "anytls" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
-    DEF_PORT="${EXIST_PORT:-443}"
+# 4. 端口输入与校验 (Cloudflare Tunnel 随机分配本地监听端口，其余允许手动指定)
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    RAND_NUM=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d '[:space:]' || true)
+    if [ -n "$RAND_NUM" ]; then
+        PORT=$(( (RAND_NUM % 40000) + 15000 ))
+    else
+        PORT=$(( ($(date +%s) % 40000) + 15000 ))
+    fi
+    WS_RAND=$(tr -dc 'a-z0-9' < /dev/urandom 2>/dev/null | head -c 8 || date +%s)
+    WS_PATH="/ws-${WS_RAND}"
+    ui_success "已自动分配本地随机监听端口: 127.0.0.1:${PORT} (WS 路径: ${WS_PATH})"
 else
-    DEF_PORT="${EXIST_PORT:-20000}"
+    if [ "$PROTO_NAME" = "anytls" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+        DEF_PORT="${EXIST_PORT:-443}"
+    else
+        DEF_PORT="${EXIST_PORT:-20000}"
+    fi
+
+    while true; do
+        printf " ${C_CYAN}?${C_RESET} 请输入监听端口 ${C_GRAY}[默认: %s]${C_RESET}: " "$DEF_PORT"
+        ui_read INPUT_PORT
+        INPUT_PORT=$(echo "$INPUT_PORT" | tr -d '[:space:]')
+        PORT="${INPUT_PORT:-$DEF_PORT}"
+        case "$PORT" in
+            ''|*[!0-9]*)
+                ui_warn "端口必须为纯数字，请重新输入！"
+                continue
+                ;;
+            *)
+                if [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; then
+                    break
+                else
+                    ui_warn "端口超出合法范围 (1-65535)，请重新输入！"
+                    continue
+                fi
+                ;;
+        esac
+    done
 fi
 
-while true; do
-    printf " ${C_CYAN}?${C_RESET} 请输入监听端口 ${C_GRAY}[默认: %s]${C_RESET}: " "$DEF_PORT"
-    ui_read INPUT_PORT
-    INPUT_PORT=$(echo "$INPUT_PORT" | tr -d '[:space:]')
-    PORT="${INPUT_PORT:-$DEF_PORT}"
-    case "$PORT" in
-        ''|*[!0-9]*)
-            ui_warn "端口必须为纯数字，请重新输入！"
-            continue
-            ;;
-        *)
-            if [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; then
-                break
-            else
-                ui_warn "端口超出合法范围 (1-65535)，请重新输入！"
-                continue
-            fi
-            ;;
-    esac
-done
-
-# 5. TUIC / VLESS Reality 协议 UUID (优先复用已有 UUID)
-if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+# 5. TUIC / VLESS 协议 UUID (优先复用已有 UUID)
+if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ] || [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
     if [ -n "$EXIST_UUID" ]; then
         GEN_UUID="$EXIST_UUID"
     else
@@ -226,7 +304,7 @@ if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
 fi
 
 # 6. 连接密码输入 (仅 hy2, tuic, anytls 需要密码)
-if [ "$PROTO_NAME" != "vless_reality" ]; then
+if [ "$PROTO_NAME" != "vless_reality" ] && [ "$PROTO_NAME" != "cf_tunnel_vless_ws" ]; then
     if [ -n "$EXIST_PASS" ]; then
         GEN_PASS="$EXIST_PASS"
     else
@@ -268,22 +346,34 @@ printf "  ${C_BOLD}节 点 协 议${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$PROTO
 printf "  ${C_BOLD}检 测 系 统${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$OS_DESC"
 printf "  ${C_BOLD}硬 件 架 构${C_RESET} : ${C_GREEN}%s (%s)${C_RESET}\n" "$ARCH" "$SB_ARCH"
 printf "  ${C_BOLD}绑 定 域 名${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$USER_DOMAIN"
-if [ "$SKIP_CF_INPUT" -eq 1 ]; then
-    printf "  ${C_BOLD}CF 认证凭证${C_RESET} : ${C_GREEN}自动复用本地已有有效证书 (跳过 DNS 验证)${C_RESET}\n"
-elif [ "$CF_AUTH_TYPE" = "2" ]; then
-    printf "  ${C_BOLD}CF 认证方式${C_RESET} : ${C_GREEN}Global API Key (${CF_Email})${C_RESET}\n"
-else
-    printf "  ${C_BOLD}CF 认证方式${C_RESET} : ${C_GREEN}API Token${C_RESET}\n"
-fi
-printf "  ${C_BOLD}监 听 端 口${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$PORT"
-if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
+    if [ "$CF_TUNNEL_MODE" = "named" ]; then
+        printf "  ${C_BOLD}隧 道 模 式${C_RESET} : ${C_GREEN}固定隧道 (Named Tunnel, 使用 Token)${C_RESET}\n"
+    else
+        printf "  ${C_BOLD}隧 道 模 式${C_RESET} : ${C_GREEN}临时隧道 (Quick Tunnel, trycloudflare.com)${C_RESET}\n"
+    fi
+    printf "  ${C_BOLD}监 听 地 址${C_RESET} : ${C_GREEN}127.0.0.1:%s (随机本地端口)${C_RESET}\n" "$PORT"
+    printf "  ${C_BOLD}WS 传输路径${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$WS_PATH"
     printf "  ${C_BOLD}用 户 UUID${C_RESET}  : ${C_GREEN}%s${C_RESET}\n" "$USER_UUID"
-fi
-if [ "$PROTO_NAME" != "vless_reality" ]; then
-    printf "  ${C_BOLD}认 证 密 码${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$PASSWORD"
+    printf "  ${C_BOLD}保 活 巡 检${C_RESET} : ${C_GREEN}crontab 每分钟检查 cloudflared 状态并自动拉起${C_RESET}\n"
 else
-    printf "  ${C_BOLD}回 落 伪 装${C_RESET} : ${C_GREEN}Nginx 本地挂载 margin 静态网站 (127.0.0.1:8443)${C_RESET}\n"
-    printf "  ${C_BOLD}Reality 密钥${C_RESET}: ${C_GREEN}sing-box 自动生成/复用已持久化密钥对${C_RESET}\n"
+    if [ "$SKIP_CF_INPUT" -eq 1 ]; then
+        printf "  ${C_BOLD}CF 认证凭证${C_RESET} : ${C_GREEN}自动复用本地已有有效证书 (跳过 DNS 验证)${C_RESET}\n"
+    elif [ "$CF_AUTH_TYPE" = "2" ]; then
+        printf "  ${C_BOLD}CF 认证方式${C_RESET} : ${C_GREEN}Global API Key (${CF_Email})${C_RESET}\n"
+    else
+        printf "  ${C_BOLD}CF 认证方式${C_RESET} : ${C_GREEN}API Token${C_RESET}\n"
+    fi
+    printf "  ${C_BOLD}监 听 端 口${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$PORT"
+    if [ "$PROTO_NAME" = "tuic" ] || [ "$PROTO_NAME" = "vless_reality" ]; then
+        printf "  ${C_BOLD}用 户 UUID${C_RESET}  : ${C_GREEN}%s${C_RESET}\n" "$USER_UUID"
+    fi
+    if [ "$PROTO_NAME" != "vless_reality" ]; then
+        printf "  ${C_BOLD}认 证 密 码${C_RESET} : ${C_GREEN}%s${C_RESET}\n" "$PASSWORD"
+    else
+        printf "  ${C_BOLD}回 落 伪 装${C_RESET} : ${C_GREEN}Nginx 本地挂载 margin 静态网站 (127.0.0.1:8443)${C_RESET}\n"
+        printf "  ${C_BOLD}Reality 密钥${C_RESET}: ${C_GREEN}sing-box 自动生成/复用已持久化密钥对${C_RESET}\n"
+    fi
 fi
 printf "${C_BOLD}${C_CYAN}----------------------------------------------------${C_RESET}\n"
 printf "按 ${C_BOLD}[Enter]${C_RESET} 开始自动化部署，或按 ${C_BOLD}[Ctrl+C]${C_RESET} 取消退出..."

@@ -1,4 +1,8 @@
 # ---------- 3. 安装与配置 acme.sh 自动化证书环境 ----------
+if [ "$SKIP_ACME" = "1" ]; then
+    ui_step "2/6" "当前协议无需本地 TLS 证书，跳过 acme.sh 配置"
+    SKIP_CERT_ISSUE=1
+else
 ui_step "2/6" "配置 acme.sh 自动化证书环境 (匿名注册)..."
 ACME_DIR="${HOME:-/root}/.acme.sh"
 mkdir -p "$CERT_DIR"
@@ -58,4 +62,5 @@ if [ "$SKIP_CERT_ISSUE" -ne 1 ]; then
         --fullchain-file "$CERT_DIR/server.crt" \
         --reloadcmd "$RELOAD_CMD"
     ui_success "证书申请与自动续签绑定完成"
+fi
 fi

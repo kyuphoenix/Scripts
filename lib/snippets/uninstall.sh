@@ -3,8 +3,8 @@ do_uninstall() {
     ui_banner "sing-box 节点完全卸载与环境清除"
 
     printf "${C_BOLD}${C_RED}⚠️  注意：此操作将执行以下清除与还原操作：${C_RESET}\n"
-    printf "  ${C_GRAY}1.${C_RESET} 停止并移除 sing-box 开机自启服务与二进制程序\n"
-    printf "  ${C_GRAY}2.${C_RESET} 清除 sing-box 配置文件、所有节点证书与密钥 (${CONF_DIR})\n"
+    printf "  ${C_GRAY}1.${C_RESET} 停止并移除 sing-box / cloudflared 开机自启服务与二进制程序\n"
+    printf "  ${C_GRAY}2.${C_RESET} 清除 sing-box 配置文件、隧道配置、所有节点证书与密钥 (${CONF_DIR})\n"
     printf "  ${C_GRAY}3.${C_RESET} 停止并移除 Nginx 服务、清理静态伪装网页模板 (/var/www/margin)\n"
     printf "  ${C_GRAY}4.${C_RESET} 卸载本脚本安装的附加包 (nginx, unzip, socat 等)\n"
     printf "  ${C_GRAY}5.${C_RESET} 卸载 acme.sh 证书申请工具并清理自动续签计划任务 (crontab)\n"
@@ -35,6 +35,25 @@ do_uninstall() {
     fi
     pkill -9 sing-box 2>/dev/null || true
     ui_success "sing-box 服务已停止并从系统中移除"
+
+    # 1.5. 停止并移除 cloudflared 隧道服务与保活任务
+    ui_info "正在停止并移除 cloudflared 服务与保活任务..."
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop cloudflared 2>/dev/null || true
+        systemctl disable cloudflared 2>/dev/null || true
+        rm -f /etc/systemd/system/cloudflared.service
+        systemctl daemon-reload 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service cloudflared stop 2>/dev/null || true
+        rc-update del cloudflared default 2>/dev/null || true
+        rm -f /etc/init.d/cloudflared
+    fi
+    pkill -9 cloudflared 2>/dev/null || true
+    rm -f "$INSTALL_DIR/cloudflared" /var/log/cloudflared.log /var/log/cf_watchdog.log 2>/dev/null || true
+    if command -v crontab >/dev/null 2>&1; then
+        crontab -l 2>/dev/null | grep -v "cf_watchdog.sh" | crontab - 2>/dev/null || true
+    fi
+    ui_success "cloudflared 服务、二进制及保活定时任务已移除"
 
     # 2. 停止并清理 Nginx 服务及伪装网站
     ui_info "正在停止并清理 Nginx 服务与伪装网页..."

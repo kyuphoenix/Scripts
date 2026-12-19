@@ -65,6 +65,19 @@ while true; do
                 printf "  ● 静态网页目录  : /var/www/margin (%s)\n" "$( [ "$MARGIN_SITE_EXISTS" -eq 1 ] && echo "存在" || echo "缺失" )"
             fi
 
+            if [ "$CF_INSTALLED" -eq 1 ] || [ "$ACTIVE_PROTO" = "Cloudflare Tunnel (VLESS+WS)" ]; then
+                printf "\n${C_BOLD}☁️  Cloudflare Tunnel (cloudflared) 状态：${C_RESET}\n"
+                if [ "$CF_RUNNING" -eq 1 ]; then
+                    printf "  ● cloudflared   : ${C_GREEN}🟢 运行中${C_RESET} (PID: %s, 版本: %s)\n" "${CF_PID:-未知}" "${CF_VERSION:-已安装}"
+                else
+                    printf "  ● cloudflared   : ${C_RED}🔴 已停止${C_RESET} (版本: %s)\n" "${CF_VERSION:-已安装}"
+                fi
+                printf "  ● 隧道模式      : %s\n" "${CF_TUNNEL_MODE:-未知}"
+                printf "  ● 隧道域名      : %s\n" "${CF_TUNNEL_DOMAIN:-未知}"
+                printf "  ● WS 路径       : %s\n" "${CF_WS_PATH:-未知}"
+                printf "  ● 保活定时任务  : %s\n" "$( [ "$CF_WATCHDOG_CRON" -eq 1 ] && echo "已配置 (每分钟巡检)" || echo "未配置" )"
+            fi
+
             printf "\n${C_BOLD}📡 网络端口监听 (sing-box & nginx)：${C_RESET}\n"
             if command -v ss >/dev/null 2>&1; then
                 ss -tulnp 2>/dev/null | grep -E "sing-box|nginx" || printf "  ${C_GRAY}(未检测到对应端口监听)${C_RESET}\n"
@@ -115,6 +128,15 @@ while true; do
                     printf "  ${C_BOLD}ShortId                 :${C_RESET} ${C_GREEN}%s${C_RESET}\n" "${REALITY_SHORT_ID}"
                     printf "\n${C_BOLD}🔗 通用导入链接 (VLESS Reality):${C_RESET}\n"
                     printf "${C_GREEN}%s${C_RESET}\n\n" "${VLESS_URL}"
+                elif [ "$ACTIVE_PROTO" = "Cloudflare Tunnel (VLESS+WS)" ]; then
+                    CF_DOMAIN="${CF_TUNNEL_DOMAIN:-$ACTIVE_DOMAIN}"
+                    ENC_PATH=$(printf '%s' "${CF_WS_PATH:-/ws}" | sed 's|/|%2F|g')
+                    CF_URL="vless://${ACTIVE_UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&type=ws&host=${CF_DOMAIN}&path=${ENC_PATH}#CF-Tunnel-VLESS-WS"
+                    printf "  ${C_BOLD}隧道模式                :${C_RESET} ${C_GREEN}%s${C_RESET}\n" "${CF_TUNNEL_MODE:-未知}"
+                    printf "  ${C_BOLD}客户端端口 (TLS)        :${C_RESET} ${C_GREEN}443${C_RESET}\n"
+                    printf "  ${C_BOLD}WS 传输路径             :${C_RESET} ${C_GREEN}%s${C_RESET}\n" "${CF_WS_PATH:-/ws}"
+                    printf "\n${C_BOLD}🔗 通用导入链接 (Cloudflare Tunnel VLESS+WS):${C_RESET}\n"
+                    printf "${C_GREEN}%s${C_RESET}\n\n" "${CF_URL}"
                 elif [ "$ACTIVE_PROTO" = "AnyTLS" ]; then
                     printf "${C_BOLD}ℹ️  AnyTLS 协议参数:${C_RESET}\n"
                     printf "  Server: %s | Port: %s | Password: %s | SNI: %s | ALPN: h2,http/1.1\n\n" "${ACTIVE_DOMAIN}" "${ACTIVE_PORT}" "${ACTIVE_PASSWORD}" "${ACTIVE_DOMAIN}"
@@ -138,8 +160,10 @@ while true; do
             printf "  ${C_CYAN}2)${C_RESET} sing-box 实时跟踪日志 (Ctrl+C 停止)\n"
             printf "  ${C_CYAN}3)${C_RESET} Nginx 错误日志\n"
             printf "  ${C_CYAN}4)${C_RESET} acme.sh 证书申请/续订日志\n"
+            printf "  ${C_CYAN}5)${C_RESET} cloudflared 隧道日志\n"
+            printf "  ${C_CYAN}6)${C_RESET} cloudflared 保活巡检日志\n"
             printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n\n"
-            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-4]: "
+            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-6]: "
             ui_read LOG_CHOICE
             LOG_CHOICE=$(echo "$LOG_CHOICE" | tr -d '[:space:]')
 
@@ -181,6 +205,24 @@ while true; do
                         printf "${C_YELLOW}未找到 acme.sh 日志文件。${C_RESET}\n"
                     fi
                     ;;
+                5)
+                    printf "\n${C_BOLD}>>> cloudflared 隧道日志：${C_RESET}\n\n"
+                    if [ -f /var/log/cloudflared.log ]; then
+                        tail -n 50 /var/log/cloudflared.log
+                    elif command -v journalctl >/dev/null 2>&1; then
+                        journalctl -u cloudflared -n 50 --no-pager 2>/dev/null || true
+                    else
+                        printf "${C_YELLOW}未找到 cloudflared 日志文件。${C_RESET}\n"
+                    fi
+                    ;;
+                6)
+                    printf "\n${C_BOLD}>>> cloudflared 保活巡检日志：${C_RESET}\n\n"
+                    if [ -f /var/log/cf_watchdog.log ]; then
+                        tail -n 50 /var/log/cf_watchdog.log
+                    else
+                        printf "${C_YELLOW}暂无保活拉起记录（说明 cloudflared 一直运行稳定或未启用保活）。${C_RESET}\n"
+                    fi
+                    ;;
                 *)
                     ;;
             esac
@@ -192,15 +234,16 @@ while true; do
         4)
             # 4. 服务启停控制
             clear 2>/dev/null || true
-            ui_banner "代理服务控制 (sing-box & Nginx)"
+            ui_banner "代理服务控制 (sing-box / Nginx / cloudflared)"
 
             printf " ${C_BOLD}请选择服务控制操作：${C_RESET}\n"
             printf "  ${C_CYAN}1)${C_RESET} 🔄 重启 sing-box 服务\n"
             printf "  ${C_CYAN}2)${C_RESET} ▶️  启动 sing-box 服务\n"
             printf "  ${C_CYAN}3)${C_RESET} ⏹️  停止 sing-box 服务\n"
             printf "  ${C_CYAN}4)${C_RESET} 🌐 重启 Nginx 服务\n"
+            printf "  ${C_CYAN}5)${C_RESET} ☁️  重启 cloudflared 隧道\n"
             printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n\n"
-            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-4]: "
+            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-5]: "
             ui_read SVC_CHOICE
             SVC_CHOICE=$(echo "$SVC_CHOICE" | tr -d '[:space:]')
 
@@ -239,6 +282,15 @@ while true; do
                     rc-service nginx restart 2>/dev/null || true
                 fi
                 ui_success "Nginx 重启命令已执行"
+            elif [ "$SVC_CHOICE" = "5" ]; then
+                ui_info "正在重启 cloudflared..."
+                if command -v systemctl >/dev/null 2>&1; then
+                    systemctl restart cloudflared 2>/dev/null || true
+                elif command -v rc-service >/dev/null 2>&1; then
+                    rc-service cloudflared restart 2>/dev/null || true
+                fi
+                sleep 1
+                ui_success "cloudflared 重启命令已执行"
             fi
 
             printf "\n${C_CYAN}按 [Enter] 键返回管理面板...${C_RESET}"
