@@ -26,11 +26,12 @@ while true; do
     printf "  ${C_CYAN}3)${C_RESET} 📜 查看运行日志 ${C_GRAY}(sing-box 最新日志 / 实时日志 / Nginx 日志)${C_RESET}\n"
     printf "  ${C_CYAN}4)${C_RESET} 🔄 服务启停控制 ${C_GRAY}(启动 / 停止 / 重启 sing-box 及 Nginx)${C_RESET}\n"
     printf "  ${C_CYAN}5)${C_RESET} 🛡️  SSL 证书状态与手动续期 ${C_GRAY}(证书详情、有效期、强制测试续订)${C_RESET}\n"
-    printf "  ${C_CYAN}6)${C_RESET} 🧹 一键完全卸载与清除环境 ${C_GRAY}(停止服务、删除配置、卸载Nginx)${C_RESET}\n"
+    printf "  ${C_CYAN}6)${C_RESET} ☁️  更新 Cloudflare Tunnel ${C_GRAY}(停止进程、拉取新版 cloudflared 并重启)${C_RESET}\n"
+    printf "  ${C_CYAN}7)${C_RESET} 🧹 一键完全卸载与清除环境 ${C_GRAY}(停止服务、删除配置、卸载Nginx)${C_RESET}\n"
     printf "  ${C_CYAN}0)${C_RESET} ⬅️  返回主引导菜单 ${C_GRAY}(Return to Main Menu)${C_RESET}\n"
     printf "  ${C_CYAN}q)${C_RESET} 🚪 退出管理面板 ${C_GRAY}(Exit)${C_RESET}\n\n"
 
-    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-6 或 q] ${C_GRAY}[默认: 1]${C_RESET}: "
+    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-7 或 q] ${C_GRAY}[默认: 1]${C_RESET}: "
     ui_read OP_CHOICE
     OP_CHOICE=$(echo "$OP_CHOICE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     OP_CHOICE="${OP_CHOICE:-1}"
@@ -351,7 +352,102 @@ while true; do
             ;;
 
         6)
-            # 6. 一键完全卸载与清除环境
+            # 6. 更新 Cloudflare Tunnel (cloudflared)
+            clear 2>/dev/null || true
+            ui_banner "更新 Cloudflare Tunnel (cloudflared)"
+            detect_system_status
+
+            CF_BIN="$INSTALL_DIR/cloudflared"
+            if [ "$CF_INSTALLED" -eq 1 ]; then
+                printf "  ● 当前版本 : ${C_CYAN}%s${C_RESET}\n" "${CF_VERSION:-未知}"
+                printf "  ● 安装路径 : %s\n\n" "${CF_BIN}"
+            else
+                ui_warn "当前系统未检测到已安装的 cloudflared，将继续执行全新拉取与安装！"
+            fi
+
+            ARCH=$(uname -m)
+            case "$ARCH" in
+                x86_64|amd64)  CF_ARCH="amd64" ;;
+                aarch64|arm64) CF_ARCH="arm64" ;;
+                armv7l|armhf)  CF_ARCH="arm" ;;
+                *)
+                    ui_error "不支持的 CPU 架构: $ARCH"
+                    printf "\n${C_CYAN}按 [Enter] 键返回管理面板...${C_RESET}"
+                    ui_read DUMMY
+                    continue
+                    ;;
+            esac
+
+            # 1. 停止当前 cloudflared 服务与进程
+            ui_info "正在暂停当前 cloudflared 隧道进程..."
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl stop cloudflared 2>/dev/null || true
+            elif command -v rc-service >/dev/null 2>&1; then
+                rc-service cloudflared stop 2>/dev/null || true
+            fi
+            pkill -9 cloudflared 2>/dev/null || true
+            sleep 1
+            ui_success "cloudflared 进程已停止"
+
+            # 2. 拉取最新版本到临时文件
+            CF_DL_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
+            CF_TMP="/tmp/cloudflared.new.$$"
+            rm -f "$CF_TMP"
+            ui_info "正在拉取最新 cloudflared (${CF_ARCH}): ${CF_DL_URL}"
+
+            DL_OK=0
+            if curl -fSL --connect-timeout 15 --max-time 180 "$CF_DL_URL" -o "$CF_TMP"; then
+                DL_OK=1
+            else
+                ui_warn "curl 下载失败，尝试使用 wget 重试..."
+                if ! command -v wget >/dev/null 2>&1; then
+                    if command -v apk >/dev/null 2>&1; then
+                        apk add --no-cache wget || true
+                    elif command -v apt-get >/dev/null 2>&1; then
+                        export DEBIAN_FRONTEND=noninteractive
+                        apt-get update -y && apt-get install -y --no-install-recommends wget || true
+                    fi
+                fi
+                if command -v wget >/dev/null 2>&1 && wget -T 15 -t 3 -O "$CF_TMP" "$CF_DL_URL"; then
+                    DL_OK=1
+                fi
+            fi
+
+            # 3. 原子替换并校验
+            if [ "$DL_OK" -eq 1 ] && [ -s "$CF_TMP" ]; then
+                chmod +x "$CF_TMP"
+                mkdir -p "$INSTALL_DIR"
+                mv -f "$CF_TMP" "$CF_BIN"
+                NEW_CF_VER=$("$CF_BIN" --version 2>/dev/null | head -n 1 || echo "unknown")
+                ui_success "cloudflared 已更新并替换成功: ${NEW_CF_VER}"
+            else
+                rm -f "$CF_TMP" 2>/dev/null || true
+                ui_error "下载新版 cloudflared 失败，已保留原有程序！"
+            fi
+
+            # 4. 重新启动 cloudflared 服务
+            ui_info "正在重新启动 cloudflared 隧道服务..."
+            if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then
+                systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
+            elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/cloudflared ]; then
+                rc-service cloudflared restart 2>/dev/null || rc-service cloudflared start 2>/dev/null || true
+            else
+                ui_warn "未检测到已注册的 cloudflared 系统服务，请先通过部署向导配置隧道。"
+            fi
+            sleep 2
+            if pgrep -x cloudflared >/dev/null 2>&1; then
+                NEW_PID=$(pgrep -x cloudflared 2>/dev/null | head -n 1 || true)
+                ui_success "cloudflared 已恢复运行 (PID: ${NEW_PID:-未知})"
+            else
+                ui_warn "暂未检测到 cloudflared 进程，请检查日志 (/var/log/cloudflared.log)"
+            fi
+
+            printf "\n${C_CYAN}按 [Enter] 键返回管理面板...${C_RESET}"
+            ui_read DUMMY
+            ;;
+
+        7)
+            # 7. 一键完全卸载与清除环境
             clear 2>/dev/null || true
             do_uninstall
             if [ -n "$SERVER_URL" ]; then
