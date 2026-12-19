@@ -122,13 +122,45 @@ if [ "$PROTO_NAME" = "cf_tunnel_vless_ws" ]; then
             ui_warn "域名不能为空，请重新输入！"
         done
         while true; do
-            printf " ${C_CYAN}?${C_RESET} 请输入 cloudflared 启动 Token ${C_GRAY}(Cloudflare Zero Trust 控制台获取)${C_RESET}: "
-            ui_read CF_TUNNEL_TOKEN
-            CF_TUNNEL_TOKEN=$(echo "$CF_TUNNEL_TOKEN" | tr -d '[:space:]')
+            printf " ${C_CYAN}?${C_RESET} 请输入 cloudflared 启动 Token 或直接粘贴 CF 给出的完整安装命令:\n"
+            printf "   ${C_GRAY}(例如: sudo cloudflared service install eyJ... 或仅 Token)${C_RESET}: "
+            ui_read RAW_TOKEN_INPUT
+            CF_TUNNEL_TOKEN=""
+
+            # 1) 匹配 --token <token> 或 --token=<token>
+            CF_TUNNEL_TOKEN=$(printf '%s' "$RAW_TOKEN_INPUT" | grep -oE '\-\-token[=[:space:]]+["'\'']?[A-Za-z0-9_+/=-]+' | head -n 1 | sed -E 's/^--token[=[:space:]]+["'\'']?//' || true)
+
+            # 2) 匹配 service install <token>
+            if [ -z "$CF_TUNNEL_TOKEN" ]; then
+                CF_TUNNEL_TOKEN=$(printf '%s' "$RAW_TOKEN_INPUT" | grep -oE 'service[[:space:]]+install[[:space:]]+["'\'']?[A-Za-z0-9_+/=-]+' | head -n 1 | sed -E 's/^service[[:space:]]+install[[:space:]]+["'\'']?//' || true)
+            fi
+
+            # 3) 匹配 Cloudflare JWT/Base64 形态 Token (ey...)
+            if [ -z "$CF_TUNNEL_TOKEN" ]; then
+                CF_TUNNEL_TOKEN=$(printf '%s' "$RAW_TOKEN_INPUT" | grep -oE 'ey[A-Za-z0-9_+/=-]{20,}' | head -n 1 || true)
+            fi
+
+            # 4) 兜底：若用户直接输入了纯 Token（去除首尾空白与引号）
+            if [ -z "$CF_TUNNEL_TOKEN" ]; then
+                CLEANED=$(printf '%s' "$RAW_TOKEN_INPUT" | tr -d '[:space:]"'\''')
+                case "$CLEANED" in
+                    *[^A-Za-z0-9_+/=-]*) ;;
+                    *) CF_TUNNEL_TOKEN="$CLEANED" ;;
+                esac
+            fi
+
             if [ -n "$CF_TUNNEL_TOKEN" ]; then
+                TOK_LEN=$(printf '%s' "$CF_TUNNEL_TOKEN" | wc -c | tr -d '[:space:]')
+                if [ "$TOK_LEN" -ge 16 ]; then
+                    TOK_HEAD=$(printf '%s' "$CF_TUNNEL_TOKEN" | cut -c1-8)
+                    TOK_TAIL=$(printf '%s' "$CF_TUNNEL_TOKEN" | awk '{print substr($0, length($0)-5)}')
+                    ui_success "已成功解析 Token: ${TOK_HEAD}...${TOK_TAIL} (长度: ${TOK_LEN})"
+                else
+                    ui_success "已解析 Token (长度: ${TOK_LEN})"
+                fi
                 break
             fi
-            ui_warn "启动 Token 不能为空，请重新输入！"
+            ui_warn "未能解析出有效 Token，请重新粘贴 CF 启动命令或纯 Token！"
         done
     else
         USER_DOMAIN="trycloudflare (启动后自动获取)"
