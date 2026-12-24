@@ -317,7 +317,9 @@ name="sing-box"
 description="sing-box Service"
 command="/usr/local/bin/sing-box"
 command_args="run -c /etc/sing-box/config.json"
-command_background="true"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/sing-box.log"
 error_log="/var/log/sing-box.err"
@@ -328,31 +330,55 @@ depend() {
 }
 SVC_EOF
     chmod +x /etc/init.d/sing-box
+    rm -f /etc/sing-box/.singbox_paused 2>/dev/null || true
     rc-update add sing-box default 2>/dev/null || true
     rc-service sing-box restart 2>/dev/null || rc-service sing-box start 2>/dev/null || true
-    ui_success "sing-box OpenRC 服务已注册并启动"
+    ui_success "sing-box OpenRC 服务 (supervise-daemon) 已注册并启动"
 else
 cat << 'SVC_EOF' > /etc/systemd/system/sing-box.service
 [Unit]
 Description=sing-box service
 Documentation=https://sing-box.sagernet.org
 After=network.target nss-lookup.target
+StartLimitIntervalSec=0
 
 [Service]
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
-Restart=on-failure
+Restart=always
 RestartSec=5s
 LimitNOFILE=infinity
 
 [Install]
 WantedBy=multi-user.target
 SVC_EOF
+    rm -f /etc/sing-box/.singbox_paused 2>/dev/null || true
     systemctl daemon-reload
     systemctl enable sing-box 2>/dev/null || true
     systemctl restart sing-box 2>/dev/null || systemctl start sing-box 2>/dev/null || true
-    ui_success "sing-box Systemd 服务已注册并启动"
+    ui_success "sing-box Systemd 服务 (Restart=always) 已注册并启动"
+fi
+
+# 创建 sing-box 每分钟兜底保活巡检脚本并添加 crontab 定时任务
+cat << 'WD_EOF' > /etc/sing-box/sb_watchdog.sh
+#!/bin/sh
+if [ -f /etc/sing-box/.singbox_paused ]; then
+    exit 0
+fi
+if ! pgrep -x sing-box >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [watchdog] sing-box 未运行，正在尝试自动拉起..." >> /var/log/sb_watchdog.log
+    if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/sing-box.service ]; then
+        systemctl restart sing-box 2>/dev/null || systemctl start sing-box 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/sing-box ]; then
+        rc-service sing-box restart 2>/dev/null || rc-service sing-box start 2>/dev/null || true
+    fi
+fi
+WD_EOF
+chmod +x /etc/sing-box/sb_watchdog.sh
+if command -v crontab >/dev/null 2>&1; then
+    (crontab -l 2>/dev/null | grep -v "sb_watchdog.sh" || true; echo "* * * * * /etc/sing-box/sb_watchdog.sh >/dev/null 2>&1") | crontab - 2>/dev/null || true
+    ui_success "已添加 sing-box 每分钟自动保活兜底任务 (crontab)"
 fi
 
 # ---------- 7. 验证并输出节点信息 ----------
@@ -436,6 +462,7 @@ CF_ENV_EOF
     chmod 600 "$CONF_DIR/cf_tunnel.env"
 
     # 注册并启动 cloudflared 服务
+    rm -f /etc/sing-box/.cloudflared_paused 2>/dev/null || true
     if [ "$OS_TYPE" = "alpine" ]; then
         cat << CF_SVC_EOF > /etc/init.d/cloudflared
 #!/sbin/openrc-run
@@ -444,7 +471,9 @@ name="cloudflared"
 description="Cloudflare Tunnel Service"
 command="${CF_BIN}"
 command_args="${CF_ARGS}"
-command_background="true"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
 pidfile="/run/\${RC_SVCNAME}.pid"
 output_log="/var/log/cloudflared.log"
 error_log="/var/log/cloudflared.log"
@@ -462,6 +491,7 @@ CF_SVC_EOF
 [Unit]
 Description=Cloudflare Tunnel service
 After=network.target sing-box.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -476,7 +506,7 @@ CF_SVC_EOF
         systemctl enable cloudflared 2>/dev/null || true
         systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
     fi
-    ui_success "cloudflared 服务已注册并启动"
+    ui_success "cloudflared 服务已注册并启动 (原生守护 + 自动重启)"
 
     # 临时隧道解析自动分配的 trycloudflare.com 域名
     if [ "$CF_TUNNEL_MODE" = "quick" ]; then
@@ -507,6 +537,9 @@ CF_SVC_EOF
     # 创建保活巡检脚本并添加 crontab 定时任务
     cat << 'WD_EOF' > /etc/sing-box/cf_watchdog.sh
 #!/bin/sh
+if [ -f /etc/sing-box/.cloudflared_paused ]; then
+    exit 0
+fi
 if ! pgrep -x cloudflared >/dev/null 2>&1; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') [watchdog] cloudflared 未运行，正在尝试自动拉起..." >> /var/log/cf_watchdog.log
     if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then

@@ -92,8 +92,11 @@ do_uninstall() {
     ui_info "正在清理 sing-box 二进制、配置文件与证书..."
     rm -f "$INSTALL_DIR/sing-box" 2>/dev/null || true
     rm -rf "$CONF_DIR" 2>/dev/null || true
-    rm -f /var/log/sing-box.log /var/log/sing-box.err 2>/dev/null || true
-    ui_success "sing-box 程序、配置及证书目录 (${CONF_DIR}) 已彻底清理"
+    rm -f /var/log/sing-box.log /var/log/sing-box.err /var/log/sb_watchdog.log 2>/dev/null || true
+    if command -v crontab >/dev/null 2>&1; then
+        crontab -l 2>/dev/null | grep -v "sb_watchdog.sh" | crontab - 2>/dev/null || true
+    fi
+    ui_success "sing-box 程序、配置、证书目录 (${CONF_DIR}) 及保活任务已彻底清理"
 
     # 5. 卸载 acme.sh 并清理 crontab 计划任务
     ui_info "正在卸载 acme.sh 证书环境与计划任务..."

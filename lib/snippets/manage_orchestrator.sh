@@ -163,8 +163,9 @@ while true; do
             printf "  ${C_CYAN}4)${C_RESET} acme.sh 证书申请/续订日志\n"
             printf "  ${C_CYAN}5)${C_RESET} cloudflared 隧道日志\n"
             printf "  ${C_CYAN}6)${C_RESET} cloudflared 保活巡检日志\n"
+            printf "  ${C_CYAN}7)${C_RESET} sing-box 保活巡检日志\n"
             printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n\n"
-            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-6]: "
+            printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-7]: "
             ui_read LOG_CHOICE
             LOG_CHOICE=$(echo "$LOG_CHOICE" | tr -d '[:space:]')
 
@@ -224,6 +225,14 @@ while true; do
                         printf "${C_YELLOW}暂无保活拉起记录（说明 cloudflared 一直运行稳定或未启用保活）。${C_RESET}\n"
                     fi
                     ;;
+                7)
+                    printf "\n${C_BOLD}>>> sing-box 保活巡检日志：${C_RESET}\n\n"
+                    if [ -f /var/log/sb_watchdog.log ]; then
+                        tail -n 50 /var/log/sb_watchdog.log
+                    else
+                        printf "${C_YELLOW}暂无保活拉起记录（说明 sing-box 一直运行稳定或未启用保活）。${C_RESET}\n"
+                    fi
+                    ;;
                 *)
                     ;;
             esac
@@ -250,6 +259,7 @@ while true; do
 
             if [ "$SVC_CHOICE" = "1" ]; then
                 ui_info "正在重启 sing-box..."
+                rm -f /etc/sing-box/.singbox_paused 2>/dev/null || true
                 if command -v systemctl >/dev/null 2>&1; then
                     systemctl restart sing-box 2>/dev/null || true
                 elif command -v rc-service >/dev/null 2>&1; then
@@ -259,6 +269,7 @@ while true; do
                 ui_success "sing-box 重启命令已执行"
             elif [ "$SVC_CHOICE" = "2" ]; then
                 ui_info "正在启动 sing-box..."
+                rm -f /etc/sing-box/.singbox_paused 2>/dev/null || true
                 if command -v systemctl >/dev/null 2>&1; then
                     systemctl start sing-box 2>/dev/null || true
                 elif command -v rc-service >/dev/null 2>&1; then
@@ -268,13 +279,15 @@ while true; do
                 ui_success "sing-box 启动命令已执行"
             elif [ "$SVC_CHOICE" = "3" ]; then
                 ui_info "正在停止 sing-box..."
+                mkdir -p /etc/sing-box 2>/dev/null || true
+                touch /etc/sing-box/.singbox_paused 2>/dev/null || true
                 if command -v systemctl >/dev/null 2>&1; then
                     systemctl stop sing-box 2>/dev/null || true
                 elif command -v rc-service >/dev/null 2>&1; then
                     rc-service sing-box stop 2>/dev/null || true
                 fi
                 pkill -9 sing-box 2>/dev/null || true
-                ui_success "sing-box 已停止"
+                ui_success "sing-box 已停止（已写入暂停标记，watchdog 不会自动拉起）"
             elif [ "$SVC_CHOICE" = "4" ]; then
                 ui_info "正在重启 Nginx..."
                 if command -v systemctl >/dev/null 2>&1; then
@@ -285,6 +298,7 @@ while true; do
                 ui_success "Nginx 重启命令已执行"
             elif [ "$SVC_CHOICE" = "5" ]; then
                 ui_info "正在重启 cloudflared..."
+                rm -f /etc/sing-box/.cloudflared_paused 2>/dev/null || true
                 if command -v systemctl >/dev/null 2>&1; then
                     systemctl restart cloudflared 2>/dev/null || true
                 elif command -v rc-service >/dev/null 2>&1; then
@@ -385,6 +399,7 @@ while true; do
                     1)
                         # 重启 cloudflared 隧道
                         ui_info "正在重启 cloudflared 隧道服务..."
+                        rm -f /etc/sing-box/.cloudflared_paused 2>/dev/null || true
                         if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then
                             systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
                         elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/cloudflared ]; then
@@ -418,7 +433,9 @@ while true; do
                                 ;;
                         esac
 
-                        # 1. 停止当前 cloudflared 服务与进程
+                        # 1. 停止当前 cloudflared 服务与进程 (写入暂停标记防止更新中途被 watchdog 拉起)
+                        mkdir -p /etc/sing-box 2>/dev/null || true
+                        touch /etc/sing-box/.cloudflared_paused 2>/dev/null || true
                         ui_info "正在暂停当前 cloudflared 隧道进程..."
                         if command -v systemctl >/dev/null 2>&1; then
                             systemctl stop cloudflared 2>/dev/null || true
@@ -466,6 +483,7 @@ while true; do
                         fi
 
                         # 4. 重新启动 cloudflared 服务
+                        rm -f /etc/sing-box/.cloudflared_paused 2>/dev/null || true
                         ui_info "正在重新启动 cloudflared 隧道服务..."
                         if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then
                             systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
