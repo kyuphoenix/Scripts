@@ -27,11 +27,12 @@ while true; do
     printf "  ${C_CYAN}4)${C_RESET} 🔄 服务启停控制 ${C_GRAY}(启动 / 停止 / 重启 sing-box 及 Nginx)${C_RESET}\n"
     printf "  ${C_CYAN}5)${C_RESET} 🛡️  SSL 证书状态与手动续期 ${C_GRAY}(证书详情、有效期、强制测试续订)${C_RESET}\n"
     printf "  ${C_CYAN}6)${C_RESET} ☁️  Cloudflare Tunnel 管理 ${C_GRAY}(重启隧道 / 更新 cloudflared)${C_RESET}\n"
-    printf "  ${C_CYAN}7)${C_RESET} 🧹 一键完全卸载与清除环境 ${C_GRAY}(停止服务、删除配置、卸载Nginx)${C_RESET}\n"
+    printf "  ${C_CYAN}7)${C_RESET} 🔁 更新服务保活配置 ${C_GRAY}(为已部署服务升级原生守护 + cron 兜底)${C_RESET}\n"
+    printf "  ${C_CYAN}8)${C_RESET} 🧹 一键完全卸载与清除环境 ${C_GRAY}(停止服务、删除配置、卸载Nginx)${C_RESET}\n"
     printf "  ${C_CYAN}0)${C_RESET} ⬅️  返回主引导菜单 ${C_GRAY}(Return to Main Menu)${C_RESET}\n"
     printf "  ${C_CYAN}q)${C_RESET} 🚪 退出管理面板 ${C_GRAY}(Exit)${C_RESET}\n\n"
 
-    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-7 或 q] ${C_GRAY}[默认: 1]${C_RESET}: "
+    printf " ${C_CYAN}?${C_RESET} 请输入选项 [0-8 或 q] ${C_GRAY}[默认: 1]${C_RESET}: "
     ui_read OP_CHOICE
     OP_CHOICE=$(echo "$OP_CHOICE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     OP_CHOICE="${OP_CHOICE:-1}"
@@ -517,7 +518,229 @@ while true; do
             ;;
 
         7)
-            # 7. 一键完全卸载与清除环境
+            # 7. 更新服务保活配置 (升级已部署服务为原生守护 + cron 兜底)
+            clear 2>/dev/null || true
+            ui_banner "更新服务保活配置 (原生守护 + cron 兜底)"
+            detect_system_status
+
+            mkdir -p "$CONF_DIR"
+
+            # 判断 init 系统类型
+            UPD_INIT=""
+            if [ -f /etc/alpine-release ] || (command -v rc-service >/dev/null 2>&1 && ! command -v systemctl >/dev/null 2>&1); then
+                UPD_INIT="openrc"
+            elif command -v systemctl >/dev/null 2>&1; then
+                UPD_INIT="systemd"
+            fi
+
+            if [ -z "$UPD_INIT" ]; then
+                ui_error "未能识别系统服务管理器 (systemd / OpenRC)，无法更新保活配置。"
+                printf "\n${C_CYAN}按 [Enter] 键返回管理面板...${C_RESET}"
+                ui_read DUMMY
+                continue
+            fi
+
+            ui_info "检测到服务管理器: ${UPD_INIT}"
+
+            # 1. 确保定时任务服务运行
+            if [ "$UPD_INIT" = "openrc" ]; then
+                CRON_SVC="cronie"
+                [ ! -f /etc/init.d/cronie ] && [ -f /etc/init.d/crond ] && CRON_SVC="crond"
+                if [ -f "/etc/init.d/${CRON_SVC}" ]; then
+                    rc-update add "$CRON_SVC" default 2>/dev/null || true
+                    rc-service "$CRON_SVC" start 2>/dev/null || true
+                fi
+            else
+                systemctl enable cron 2>/dev/null || systemctl enable crond 2>/dev/null || true
+                systemctl start cron 2>/dev/null || systemctl start crond 2>/dev/null || true
+            fi
+
+            # 2. 更新 sing-box 保活配置
+            if [ "$SB_INSTALLED" -eq 1 ] && [ -f "$CONF_DIR/config.json" ]; then
+                ui_info "正在更新 sing-box 双层保活配置..."
+                rm -f /etc/sing-box/.singbox_paused 2>/dev/null || true
+                if [ "$UPD_INIT" = "openrc" ]; then
+                    cat << 'SVC_EOF' > /etc/init.d/sing-box
+#!/sbin/openrc-run
+
+name="sing-box"
+description="sing-box Service"
+command="/usr/local/bin/sing-box"
+command_args="run -c /etc/sing-box/config.json"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/sing-box.log"
+error_log="/var/log/sing-box.err"
+
+depend() {
+    need net
+    after firewall
+}
+SVC_EOF
+                    chmod +x /etc/init.d/sing-box
+                    rc-update add sing-box default 2>/dev/null || true
+                    rc-service sing-box restart 2>/dev/null || rc-service sing-box start 2>/dev/null || true
+                else
+                    cat << 'SVC_EOF' > /etc/systemd/system/sing-box.service
+[Unit]
+Description=sing-box service
+Documentation=https://sing-box.sagernet.org
+After=network.target nss-lookup.target
+StartLimitIntervalSec=0
+
+[Service]
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=always
+RestartSec=5s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target
+SVC_EOF
+                    systemctl daemon-reload
+                    systemctl enable sing-box 2>/dev/null || true
+                    systemctl restart sing-box 2>/dev/null || systemctl start sing-box 2>/dev/null || true
+                fi
+
+                cat << 'WD_EOF' > /etc/sing-box/sb_watchdog.sh
+#!/bin/sh
+if [ -f /etc/sing-box/.singbox_paused ]; then
+    exit 0
+fi
+if ! pgrep -x sing-box >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [watchdog] sing-box 未运行，正在尝试自动拉起..." >> /var/log/sb_watchdog.log
+    if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/sing-box.service ]; then
+        systemctl restart sing-box 2>/dev/null || systemctl start sing-box 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/sing-box ]; then
+        rc-service sing-box restart 2>/dev/null || rc-service sing-box start 2>/dev/null || true
+    fi
+fi
+WD_EOF
+                chmod +x /etc/sing-box/sb_watchdog.sh
+                if command -v crontab >/dev/null 2>&1; then
+                    (crontab -l 2>/dev/null | grep -v "sb_watchdog.sh" || true; echo "* * * * * /etc/sing-box/sb_watchdog.sh >/dev/null 2>&1") | crontab - 2>/dev/null || true
+                fi
+                sleep 1
+                if pgrep -x sing-box >/dev/null 2>&1; then
+                    ui_success "sing-box 保活已升级并正常运行"
+                else
+                    ui_warn "sing-box 保活已更新，但暂未检测到进程，请检查日志"
+                fi
+            else
+                ui_info "未检测到已部署的 sing-box 配置，跳过 sing-box 保活更新"
+            fi
+
+            # 3. 更新 cloudflared 保活配置 (若已安装且存在隧道配置或服务文件)
+            if [ "$CF_INSTALLED" -eq 1 ]; then
+                CF_BIN="$INSTALL_DIR/cloudflared"
+                [ ! -x "$CF_BIN" ] && CF_BIN=$(command -v cloudflared)
+                CF_ARGS=""
+
+                if [ -f "$CONF_DIR/cf_tunnel.env" ]; then
+                    . "$CONF_DIR/cf_tunnel.env" 2>/dev/null || true
+                    if [ "$CF_TUNNEL_MODE" = "named" ] && [ -n "$CF_TUNNEL_TOKEN" ]; then
+                        CF_ARGS="tunnel --no-autoupdate --logfile /var/log/cloudflared.log run --token ${CF_TUNNEL_TOKEN}"
+                    elif [ "$CF_TUNNEL_MODE" = "quick" ] && [ -n "$CF_TUNNEL_PORT" ]; then
+                        CF_ARGS="tunnel --no-autoupdate --logfile /var/log/cloudflared.log --url http://127.0.0.1:${CF_TUNNEL_PORT}"
+                    fi
+                fi
+
+                # 若 env 不完整，兜底保留现有服务文件中的启动参数
+                if [ -z "$CF_ARGS" ]; then
+                    if [ -f /etc/init.d/cloudflared ]; then
+                        CF_ARGS=$(sed -n 's/^command_args="\(.*\)"$/\1/p' /etc/init.d/cloudflared | head -n 1 || true)
+                    elif [ -f /etc/systemd/system/cloudflared.service ]; then
+                        CF_ARGS=$(sed -n "s|^ExecStart=[^ ]* ||p" /etc/systemd/system/cloudflared.service | head -n 1 || true)
+                    fi
+                fi
+
+                if [ -n "$CF_ARGS" ]; then
+                    ui_info "正在更新 cloudflared 双层保活配置..."
+                    rm -f /etc/sing-box/.cloudflared_paused 2>/dev/null || true
+                    if [ "$UPD_INIT" = "openrc" ]; then
+                        cat << CF_SVC_EOF > /etc/init.d/cloudflared
+#!/sbin/openrc-run
+
+name="cloudflared"
+description="Cloudflare Tunnel Service"
+command="${CF_BIN}"
+command_args="${CF_ARGS}"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+pidfile="/run/\${RC_SVCNAME}.pid"
+output_log="/var/log/cloudflared.log"
+error_log="/var/log/cloudflared.log"
+
+depend() {
+    need net
+    after sing-box
+}
+CF_SVC_EOF
+                        chmod +x /etc/init.d/cloudflared
+                        rc-update add cloudflared default 2>/dev/null || true
+                        rc-service cloudflared restart 2>/dev/null || rc-service cloudflared start 2>/dev/null || true
+                    else
+                        cat << CF_SVC_EOF > /etc/systemd/system/cloudflared.service
+[Unit]
+Description=Cloudflare Tunnel service
+After=network.target sing-box.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=${CF_BIN} ${CF_ARGS}
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+CF_SVC_EOF
+                        systemctl daemon-reload
+                        systemctl enable cloudflared 2>/dev/null || true
+                        systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
+                    fi
+
+                    cat << 'WD_EOF' > /etc/sing-box/cf_watchdog.sh
+#!/bin/sh
+if [ -f /etc/sing-box/.cloudflared_paused ]; then
+    exit 0
+fi
+if ! pgrep -x cloudflared >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [watchdog] cloudflared 未运行，正在尝试自动拉起..." >> /var/log/cf_watchdog.log
+    if command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/cloudflared.service ]; then
+        systemctl restart cloudflared 2>/dev/null || systemctl start cloudflared 2>/dev/null || true
+    elif command -v rc-service >/dev/null 2>&1 && [ -f /etc/init.d/cloudflared ]; then
+        rc-service cloudflared restart 2>/dev/null || rc-service cloudflared start 2>/dev/null || true
+    fi
+fi
+WD_EOF
+                    chmod +x /etc/sing-box/cf_watchdog.sh
+                    if command -v crontab >/dev/null 2>&1; then
+                        (crontab -l 2>/dev/null | grep -v "cf_watchdog.sh" || true; echo "* * * * * /etc/sing-box/cf_watchdog.sh >/dev/null 2>&1") | crontab - 2>/dev/null || true
+                    fi
+                    sleep 2
+                    if pgrep -x cloudflared >/dev/null 2>&1; then
+                        ui_success "cloudflared 保活已升级并正常运行"
+                    else
+                        ui_warn "cloudflared 保活已更新，但暂未检测到进程，请检查日志 (/var/log/cloudflared.log)"
+                    fi
+                else
+                    ui_warn "未能解析现有 cloudflared 启动参数，跳过服务文件重写"
+                fi
+            fi
+
+            printf "\n${C_GREEN}✔ 保活配置更新完成！原有节点配置、证书与密钥均已保留。${C_RESET}\n"
+            printf "\n${C_CYAN}按 [Enter] 键返回管理面板...${C_RESET}"
+            ui_read DUMMY
+            ;;
+
+        8)
+            # 8. 一键完全卸载与清除环境
             clear 2>/dev/null || true
             do_uninstall
             if [ -n "$SERVER_URL" ]; then
